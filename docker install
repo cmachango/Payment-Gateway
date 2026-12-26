@@ -1,0 +1,127 @@
+1. Clone the the Git
+git clone --depth 1 --branch latest https://github.com/juspay/hyperswitch
+
+2. Change to hyperswitch directory
+cd hyperswitch
+
+3. create a bashfile
+nano install-hyperswitch.sh
+-------------------------------------------------------------------------------
+#!/usr/bin/env bash
+# Installs Hyperswitch locally with Docker, including the fixes needed on
+# networks that inspect HTTPS. Ubuntu/Debian or WSL. For local testing only.
+#
+# Usage:     bash install-hyperswitch.sh [folder]      (default: ./hyperswitch)
+# Optional:  HS_REF=<git commit>            use a known-good repo version
+#            HS_SERVER_IMAGE=<image@sha256> use a known-good server image
+set -euo pipefail
+
+DIR="${1:-hyperswitch}"
+CA=/etc/ssl/certs/ca-certificates.crt
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+echo "== Checking this machine"
+for c in git curl docker; do
+  command -v "$c" >/dev/null || fail "'$c' is not installed."
+done
+docker info >/dev/null 2>&1 || fail "Docker isn't running, or you don't have permission to use it."
+docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is missing."
+[ -f "$CA" ] || fail "$CA not found. This script supports Ubuntu/Debian."
+curl -sSLo /dev/null https://github.com || fail "This machine can't reach GitHub securely. If the error above mentions a certificate, install your company's root certificate first (ask IT), then run: sudo update-ca-certificates"
+
+if [ ! -d "$DIR" ]; then
+  echo "== Downloading Hyperswitch"
+  git clone --filter=blob:none https://github.com/juspay/hyperswitch.git "$DIR"
+fi
+cd "$DIR"
+[ -f docker-compose.yml ] && [ -f scripts/setup.sh ] || fail "'$DIR' is not a Hyperswitch folder."
+if [ -n "${HS_REF:-}" ]; then git checkout "$HS_REF"; fi
+
+echo "== Writing docker-compose.override.yml"
+if [ -f docker-compose.override.yml ]; then
+  cp docker-compose.override.yml "docker-compose.override.yml.bak.$(date +%s)"
+fi
+cat > docker-compose.override.yml <<'EOF'
+services:
+  # Installs tools using this machine's certificates, runs the migrations
+  # without regenerating schema.rs, then adds settings the server requires.
+  migration_runner:
+    depends_on:
+      pg:
+        condition: service_healthy
+    volumes:
+      - /etc/ssl/certs/ca-certificates.crt:/host-ca.crt:ro
+    environment:
+      - CURL_CA_BUNDLE=/host-ca.crt
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        apt-get update && apt-get install -y curl xz-utils postgresql-client
+        curl --proto '=https' --tlsv1.2 -LsSf https://github.com/diesel-rs/diesel/releases/download/v2.3.5/diesel_cli-installer.sh | bash
+        touch /tmp/diesel-empty.toml
+        /root/.cargo/bin/diesel migration run --migration-dir /app/migrations --config-file /tmp/diesel-empty.toml
+        psql "$$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+        INSERT INTO configs (key, config) VALUES
+          ('payment_callback', '{"mode":"enforced"}'),
+          ('connector_webhook_token', '{"mode":"enforced"}')
+        ON CONFLICT (key) DO NOTHING;
+        SQL
+
+  # Alpine packages over HTTP (apk still verifies signatures), seeded with bash.
+  superposition-init:
+    command:
+      - sh
+      - -c
+      - |
+        sed -i 's|https://cdn.alpinelinux.org|http://dl-cdn.alpinelinux.org/alpine|; s|https://dl-cdn|http://dl-cdn|' /etc/apk/repositories &&
+        apk add --no-cache bash curl jq yq &&
+        bash /seed_superposition.sh
+
+  prestart-hook:
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        sed -i 's|https://cdn.alpinelinux.org|http://dl-cdn.alpinelinux.org/alpine|; s|https://dl-cdn|http://dl-cdn|' /etc/apk/repositories &&
+        apk add --no-cache bash &&
+        /bin/bash /prestart_hook.sh
+
+  create-default-user:
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        sed -i 's|https://cdn.alpinelinux.org|http://dl-cdn.alpinelinux.org/alpine|; s|https://dl-cdn|http://dl-cdn|' /etc/apk/repositories &&
+        apk add --no-cache bash jq &&
+        /bin/bash /create_default_user.sh
+
+  poststart-hook:
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        sed -i 's|https://cdn.alpinelinux.org|http://dl-cdn.alpinelinux.org/alpine|; s|https://dl-cdn|http://dl-cdn|' /etc/apk/repositories &&
+        apk add --no-cache bash jq &&
+        /bin/bash /poststart_hook.sh
+EOF
+if [ -n "${HS_SERVER_IMAGE:-}" ]; then
+  printf '\n  hyperswitch-server:\n    image: %s\n' "$HS_SERVER_IMAGE" >> docker-compose.override.yml
+fi
+docker compose config --quiet
+
+echo "== Starting Hyperswitch (seeding takes about 3 minutes)"
+bash scripts/setup.sh
+---------------------------------------------------------------------------------------------------------------------------------------------------
+
+4. run the batch.
+        
+bash install-hyperswitch.sh
+
+5. URL
+      http://localhost:9000
+
+6. Credential.
+        username: demo@hyperswitch.com
+        password: Hyperswitch@123
